@@ -221,6 +221,7 @@ static void testWrongOrderReject()
 
     // Sign with pre-int so MIC passes and we exercise wrong-order path.
     OctetString kPre = crypto::pc5::direct::DeriveKPreInt(testMasterKey(), "knrp");
+    bogus.mic32Present = true;
     bogus.mic32 = crypto::pc5::direct::ComputeMic32(kPre, bogus);
 
     pc5::DirectCommPdu out;
@@ -276,6 +277,99 @@ static void testMicFailureReject()
     assert(responder.currentStep() == DirectCommStep::REJECTED);
 
     printf("  Negative MIC failure: PASS\n");
+}
+
+static void testMic128HandshakeAndTamperReject()
+{
+    DirectCommContext ctxI;
+    ctxI.role = DirectCommRole::INITIATOR;
+    ctxI.localL2Id = 10;
+    ctxI.peerL2Id = 20;
+    ctxI.txnId = 30;
+    ctxI.knrpId = "knrp";
+    ctxI.kNrProSe = testMasterKey();
+    ctxI.policy.micTruncBits = 128;
+
+    DirectCommContext ctxR;
+    ctxR.role = DirectCommRole::RESPONDER;
+    ctxR.localL2Id = 20;
+    ctxR.peerL2Id = 10;
+    ctxR.txnId = 30;
+    ctxR.knrpId = "knrp";
+    ctxR.kNrProSe = testMasterKey();
+    ctxR.policy.micTruncBits = 128;
+
+    DirectCommFlowEngine initiator{std::move(ctxI)};
+    DirectCommFlowEngine responder{std::move(ctxR)};
+
+    pc5::DirectCommPdu dcr;
+    assert(initiator.start(dcr));
+    assert(dcr.mic128Present);
+
+    pc5::DirectCommPdu smc;
+    assert(responder.handleIncoming(dcr, &smc));
+    assert(smc.msgType == pc5::DirectCommMsgType::SMC);
+    assert(smc.selectedIntAlg == INT_HMAC_SHA256_MIC128);
+    assert(smc.mic128Present);
+
+    pc5::DirectCommPdu comp;
+    assert(initiator.handleIncoming(smc, &comp));
+    assert(comp.msgType == pc5::DirectCommMsgType::SMC_COMP);
+    assert(comp.mic128Present);
+
+    // Tamper MIC-128
+    comp.mic128.data()[0] ^= 0x01;
+
+    pc5::DirectCommPdu out;
+    bool ok = responder.handleIncoming(comp, &out);
+    assert(!ok);
+    assert(out.msgType == pc5::DirectCommMsgType::DCJ);
+    assert(out.cause == static_cast<uint8_t>(DirectCommCause::DCJ_CAUSE_MIC_FAILURE));
+
+    printf("  MIC-128 handshake tamper -> MIC_FAILURE: PASS\n");
+}
+
+static void testMic128WrongTagReject()
+{
+    DirectCommContext ctxI;
+    ctxI.role = DirectCommRole::INITIATOR;
+    ctxI.localL2Id = 1;
+    ctxI.peerL2Id = 2;
+    ctxI.txnId = 55;
+    ctxI.knrpId = "knrp";
+    ctxI.kNrProSe = testMasterKey();
+    ctxI.policy.micTruncBits = 128;
+
+    DirectCommContext ctxR;
+    ctxR.role = DirectCommRole::RESPONDER;
+    ctxR.localL2Id = 2;
+    ctxR.peerL2Id = 1;
+    ctxR.txnId = 55;
+    ctxR.knrpId = "knrp";
+    ctxR.kNrProSe = testMasterKey();
+    ctxR.policy.micTruncBits = 128;
+
+    DirectCommFlowEngine initiator{std::move(ctxI)};
+    DirectCommFlowEngine responder{std::move(ctxR)};
+
+    pc5::DirectCommPdu dcr, smc, comp;
+    assert(initiator.start(dcr));
+    assert(responder.handleIncoming(dcr, &smc));
+    assert(initiator.handleIncoming(smc, &comp));
+
+    // Replace MIC128 with MIC32 (wrong tag for selected alg).
+    comp.mic128Present = false;
+    comp.mic128 = {};
+    comp.mic32Present = true;
+    comp.mic32 = crypto::pc5::direct::ComputeMic32(responder.context().kInt, comp);
+
+    pc5::DirectCommPdu out;
+    bool ok = responder.handleIncoming(comp, &out);
+    assert(!ok);
+    assert(out.msgType == pc5::DirectCommMsgType::DCJ);
+    assert(out.cause == static_cast<uint8_t>(DirectCommCause::DCJ_CAUSE_MIC_FAILURE));
+
+    printf("  MIC-128 wrong MIC tag (MIC32) -> MIC_FAILURE: PASS\n");
 }
 
 static void testDuplicateDataReplayRejected()
@@ -364,6 +458,8 @@ int main()
     testHappyPathUdp();
     testWrongOrderReject();
     testMicFailureReject();
+    testMic128HandshakeAndTamperReject();
+    testMic128WrongTagReject();
     testDuplicateDataReplayRejected();
     testPolicyMismatchReject();
 

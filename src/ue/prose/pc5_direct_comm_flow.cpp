@@ -24,6 +24,20 @@ const char *DirectCommStepName(DirectCommStep s)
     }
 }
 
+const char *DirectCommEventTypeName(DirectCommEventType t)
+{
+    switch (t)
+    {
+    case DirectCommEventType::SESSION_START: return "SESSION_START";
+    case DirectCommEventType::STEP_TRANSITION: return "STEP_TRANSITION";
+    case DirectCommEventType::REJECT: return "REJECT";
+    case DirectCommEventType::FIRST_DATA_TX: return "FIRST_DATA_TX";
+    case DirectCommEventType::FIRST_DATA_RX: return "FIRST_DATA_RX";
+    default: return "?";
+    }
+}
+
+
 static bool containsAlg(const std::vector<uint8_t> &list, uint8_t alg)
 {
     for (auto v : list)
@@ -36,11 +50,19 @@ DirectCommPolicyDecision NegotiatePc5Policy(const DirectCommPolicy &local, const
 {
     DirectCommPolicyDecision d;
 
+    // Integrity selection: strongest-first preference across the intersection.
+    // repo-local IDs: 0x02 MIC128, 0x01 MIC32, 0x00 NULL
+    const uint8_t prefInt[] = {INT_HMAC_SHA256_MIC128, INT_HMAC_SHA256_MIC32, INT_NULL};
+
     bool intFound = false;
-    for (auto alg : remoteOffer.intAlgList)
+    for (auto alg : prefInt)
     {
-        if (containsAlg(local.intAlgList, alg))
+        if (containsAlg(remoteOffer.intAlgList, alg) && containsAlg(local.intAlgList, alg))
         {
+            // Enforce local NULL-integrity policy.
+            if (alg == INT_NULL && !local.allowNullIntegrity)
+                continue;
+
             d.selectedIntAlg = alg;
             intFound = true;
             break;
@@ -51,16 +73,11 @@ DirectCommPolicyDecision NegotiatePc5Policy(const DirectCommPolicy &local, const
     {
         if (local.intRequired || remoteOffer.intRequired)
         {
-            d.rejectCause = DirectCommCause::DCJ_CAUSE_POLICY_MISMATCH_INT;
+            d.rejectCause = DirectCommCause::DCJ_CAUSE_REQUIRED_INT;
             return d;
         }
-
-        if (!local.allowNullIntegrity)
-        {
-            d.rejectCause = DirectCommCause::DCJ_CAUSE_POLICY_MISMATCH_INT;
-            return d;
-        }
-        d.selectedIntAlg = INT_NULL;
+        d.rejectCause = DirectCommCause::DCJ_CAUSE_POLICY_MISMATCH_INT;
+        return d;
     }
 
     bool encFound = false;
@@ -149,12 +166,47 @@ DirectCommFlowEngine::DirectCommFlowEngine(DirectCommContext &&ctx) : m_ctx(std:
     else
         m_ctx.step = DirectCommStep::WAIT_DCR;
 
-    m_ctx.kPreInt = crypto::pc5::direct::DeriveKPreInt(m_ctx.kNrProSe, m_ctx.knrpId);
+    if (m_ctx.appId.empty())
+        m_ctx.appId = "default";
+
+    // Back-compat knob: micTruncBits limits/extends what we can offer/accept.
+    // - default remains MIC-32 only.
+    // - if configured to 128, ensure MIC-128 is supported and preferred.
+    if (m_ctx.policy.micTruncBits == 128)
+    {
+        if (!containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC128))
+            m_ctx.policy.intAlgList.insert(m_ctx.policy.intAlgList.begin(), INT_HMAC_SHA256_MIC128);
+        if (!containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC32))
+            m_ctx.policy.intAlgList.push_back(INT_HMAC_SHA256_MIC32);
+    }
+    else if (m_ctx.policy.micTruncBits == 32)
+    {
+        // If user left MIC-128 in the list but configured MIC-32 truncation, drop MIC-128.
+        std::vector<uint8_t> filtered;
+        for (auto a : m_ctx.policy.intAlgList)
+            if (a != INT_HMAC_SHA256_MIC128)
+                filtered.push_back(a);
+        m_ctx.policy.intAlgList = std::move(filtered);
+        if (m_ctx.policy.intAlgList.empty())
+            m_ctx.policy.intAlgList = {INT_HMAC_SHA256_MIC32};
+    }
+
+    if (m_ctx.kNrProSe.length() != 0)
+        m_ctx.kPreInt = crypto::pc5::direct::DeriveKPreInt(m_ctx.kNrProSe, m_ctx.knrpId);
+
     m_ctx.antiReplay.setWindow(m_ctx.policy.replayWindow);
 
     const uint64_t t0 = nowMs();
     m_ctx.stepEnterMs = t0;
     m_ctx.lastActivityMs = t0;
+
+    DirectCommEvent ev;
+    ev.type = DirectCommEventType::SESSION_START;
+    ev.role = m_ctx.role;
+    ev.localL2Id = m_ctx.localL2Id;
+    ev.peerL2Id = m_ctx.peerL2Id;
+    ev.txnId = m_ctx.txnId;
+    m_ctx.events.push_back(ev);
 }
 
 DirectCommStep DirectCommFlowEngine::currentStep() const
@@ -166,6 +218,16 @@ DirectCommStep DirectCommFlowEngine::currentStep() const
 const DirectCommContext &DirectCommFlowEngine::context() const
 {
     return m_ctx;
+}
+
+// (removed duplicate drainEvents)
+
+std::vector<DirectCommEvent> DirectCommFlowEngine::drainEvents()
+{
+    std::lock_guard<std::mutex> lk(m_mtx);
+    std::vector<DirectCommEvent> out;
+    out.swap(m_ctx.events);
+    return out;
 }
 
 uint64_t DirectCommFlowEngine::nowMs() const
@@ -181,9 +243,13 @@ void DirectCommFlowEngine::clearSessionState()
     m_ctx.nonceR = {};
     m_ctx.selectedIntAlg = 0;
     m_ctx.selectedEncAlg = 0;
+    m_ctx.kPreInt = {};
     m_ctx.kSess = {};
     m_ctx.kInt = {};
     m_ctx.lastRxData = {};
+    m_ctx.emittedFirstDataRx = false;
+    m_ctx.emittedFirstDataTx = false;
+    m_ctx.events.clear();
     m_ctx.txSeq = 1;
     m_ctx.rxLastSeq = 0;
     m_ctx.antiReplay.reset();
@@ -212,6 +278,29 @@ void DirectCommFlowEngine::transition(uint64_t tNow, DirectCommStep to)
     m_ctx.step = to;
     m_ctx.stepEnterMs = tNow;
     m_ctx.transitions.push_back({from, to});
+
+    DirectCommEvent ev;
+    ev.type = DirectCommEventType::STEP_TRANSITION;
+    ev.from = from;
+    ev.to = to;
+    ev.role = m_ctx.role;
+    ev.localL2Id = m_ctx.localL2Id;
+    ev.peerL2Id = m_ctx.peerL2Id;
+    ev.txnId = m_ctx.txnId;
+    m_ctx.events.push_back(ev);
+}
+
+void DirectCommFlowEngine::emitReject(DirectCommCause cause)
+{
+    m_ctx.lastFailCause = static_cast<uint8_t>(cause);
+    DirectCommEvent ev;
+    ev.type = DirectCommEventType::REJECT;
+    ev.rejectCause = cause;
+    ev.role = m_ctx.role;
+    ev.localL2Id = m_ctx.localL2Id;
+    ev.peerL2Id = m_ctx.peerL2Id;
+    ev.txnId = m_ctx.txnId;
+    m_ctx.events.push_back(ev);
 }
 
 OctetString DirectCommFlowEngine::generateNonce16()
@@ -246,6 +335,51 @@ static uint32_t generatePseudoL2Id(uint32_t avoidA, uint32_t avoidB)
     if (v == 0 || v == avoidA || v == avoidB)
         v ^= 0x5A5A5A5Au;
     return v == 0 ? 1u : v;
+}
+
+bool DirectCommFlowEngine::ensureRootKey(uint32_t peerL2Id, const std::string &knrpId, DirectCommCause &outCause)
+{
+    if (m_ctx.appId.empty())
+        m_ctx.appId = "default";
+
+    // Prefer keystore lookup when provided; this allows responder to accept arbitrary KNRP IDs.
+    if (m_ctx.knrpKeystore)
+    {
+        auto r = m_ctx.knrpKeystore->lookup(peerL2Id, knrpId, m_ctx.appId);
+        if (!r.ok() || r.material == nullptr)
+        {
+            outCause = DirectCommCause::DCJ_CAUSE_KEY_NOT_FOUND;
+            return false;
+        }
+        if (r.material->kNrProSe.length() != 32)
+        {
+            outCause = DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR;
+            return false;
+        }
+
+        m_ctx.knrpId = knrpId;
+        m_ctx.kNrProSe = r.material->kNrProSe.copy();
+        m_ctx.kPreInt = crypto::pc5::direct::DeriveKPreInt(m_ctx.kNrProSe, m_ctx.knrpId);
+        return true;
+    }
+
+    // No keystore: require caller to pre-provision the right key.
+    if (m_ctx.kNrProSe.length() != 32)
+    {
+        outCause = (m_ctx.kNrProSe.length() == 0) ? DirectCommCause::DCJ_CAUSE_KEY_NOT_FOUND
+                                                  : DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR;
+        return false;
+    }
+
+    if (m_ctx.knrpId != knrpId)
+    {
+        outCause = DirectCommCause::DCJ_CAUSE_KEY_NOT_FOUND;
+        return false;
+    }
+
+    // Ensure derived material matches the selected KNRP ID.
+    m_ctx.kPreInt = crypto::pc5::direct::DeriveKPreInt(m_ctx.kNrProSe, m_ctx.knrpId);
+    return true;
 }
 
 void DirectCommFlowEngine::abort()
@@ -313,6 +447,10 @@ bool DirectCommFlowEngine::start(uint64_t tNow, pc5::DirectCommPdu &out)
     // Ensure previous material is not reused.
     clearSessionState();
 
+    DirectCommCause keyCause = DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR;
+    if (!ensureRootKey(m_ctx.peerL2Id, m_ctx.knrpId, keyCause))
+        return false;
+
     if (m_ctx.enablePseudonymousL2Ids)
     {
         m_ctx.sessionLocalL2Id = generatePseudoL2Id(m_ctx.localL2Id, m_ctx.peerL2Id);
@@ -339,7 +477,22 @@ bool DirectCommFlowEngine::start(uint64_t tNow, pc5::DirectCommPdu &out)
     pdu.encRequired = m_ctx.policy.encRequired ? 1 : 0;
     pdu.userInfo = "ueransim-direct-comm";
 
-    pdu.mic32 = crypto::pc5::direct::ComputeMic32(m_ctx.kPreInt, pdu);
+    // Pre-negotiation MIC: use our strongest offered algorithm (MIC-128 preferred when offered).
+    uint8_t preIntAlg = containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC128)
+                            ? INT_HMAC_SHA256_MIC128
+                            : (containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC32) ? INT_HMAC_SHA256_MIC32 : INT_NULL);
+    (void)crypto::pc5::direct::SignPdu(m_ctx.kPreInt, pdu, preIntAlg);
+
+    // Observability: stable trigger point for session start.
+    {
+        DirectCommEvent ev;
+        ev.type = DirectCommEventType::SESSION_START;
+        ev.role = m_ctx.role;
+        ev.localL2Id = m_ctx.localL2Id;
+        ev.peerL2Id = m_ctx.peerL2Id;
+        ev.txnId = m_ctx.txnId;
+        m_ctx.events.push_back(ev);
+    }
 
     out = std::move(pdu);
     transition(tNow, DirectCommStep::WAIT_SMC);
@@ -349,6 +502,8 @@ bool DirectCommFlowEngine::start(uint64_t tNow, pc5::DirectCommPdu &out)
 
 bool DirectCommFlowEngine::makeReject(DirectCommCause cause, pc5::DirectCommPdu &out)
 {
+    emitReject(cause);
+
     pc5::DirectCommPdu pdu;
     pdu.version = 1;
     pdu.msgType = pc5::DirectCommMsgType::DCJ;
@@ -361,7 +516,9 @@ bool DirectCommFlowEngine::makeReject(DirectCommCause cause, pc5::DirectCommPdu 
     pdu.cause = static_cast<uint8_t>(cause);
 
     const OctetString &key = (m_ctx.kInt.length() > 0) ? m_ctx.kInt : m_ctx.kPreInt;
-    pdu.mic32 = crypto::pc5::direct::ComputeMic32(key, pdu);
+    uint8_t alg = (m_ctx.selectedIntAlg != 0) ? m_ctx.selectedIntAlg
+                 : (containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC128) ? INT_HMAC_SHA256_MIC128 : INT_HMAC_SHA256_MIC32);
+    (void)crypto::pc5::direct::SignPdu(key, pdu, alg);
 
     out = std::move(pdu);
     // Caller does the transition with an explicit time.
@@ -383,7 +540,9 @@ bool DirectCommFlowEngine::makeAbort(uint8_t cause, pc5::DirectCommPdu &out)
 
     const OctetString &key = (m_ctx.kInt.length() > 0) ? m_ctx.kInt : m_ctx.kPreInt;
     // ABORT is control-plane; sign if possible.
-    pdu.mic32 = crypto::pc5::direct::ComputeMic32(key, pdu);
+    uint8_t alg = (m_ctx.selectedIntAlg != 0) ? m_ctx.selectedIntAlg
+                 : (containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC128) ? INT_HMAC_SHA256_MIC128 : INT_HMAC_SHA256_MIC32);
+    (void)crypto::pc5::direct::SignPdu(key, pdu, alg);
 
     out = std::move(pdu);
     return true;
@@ -416,7 +575,9 @@ bool DirectCommFlowEngine::handleIncoming(uint64_t tNow, const pc5::DirectCommPd
     if (in.msgType == pc5::DirectCommMsgType::ABORT)
     {
         const OctetString &key = (m_ctx.kInt.length() > 0) ? m_ctx.kInt : m_ctx.kPreInt;
-        (void)crypto::pc5::direct::VerifyMic32(key, in);
+        uint8_t alg = (m_ctx.selectedIntAlg != 0) ? m_ctx.selectedIntAlg
+                     : (in.mic128Present ? INT_HMAC_SHA256_MIC128 : INT_HMAC_SHA256_MIC32);
+        (void)crypto::pc5::direct::VerifyMic(key, in, alg);
 
         m_ctx.lastFailCause = in.cause;
         transition(tNow, DirectCommStep::FAILED);
@@ -426,10 +587,25 @@ bool DirectCommFlowEngine::handleIncoming(uint64_t tNow, const pc5::DirectCommPd
 
     if (!m_ctx.antiReplay.accept(in.txnId, in.srcL2Id, in.seqNum))
     {
+        emitReject(DirectCommCause::DCJ_CAUSE_REPLAY_DETECTED);
         if (outResp)
         {
             pc5::DirectCommPdu rej;
-            makeReject(DirectCommCause::DCJ_CAUSE_REPLAY_DETECTED, rej);
+            // makeReject also emits REJECT; avoid double count by calling low-level builder directly.
+            // Here we build the PDU inline.
+            rej.version = 1;
+            rej.msgType = pc5::DirectCommMsgType::DCJ;
+            rej.srcL2Id = m_ctx.enablePseudonymousL2Ids ? (m_ctx.sessionLocalL2Id != 0 ? m_ctx.sessionLocalL2Id : m_ctx.localL2Id)
+                                                        : m_ctx.localL2Id;
+            rej.dstL2Id = m_ctx.enablePseudonymousL2Ids ? (m_ctx.sessionPeerKnown ? m_ctx.sessionPeerL2Id : m_ctx.peerL2Id)
+                                                        : m_ctx.peerL2Id;
+            rej.txnId = m_ctx.txnId;
+            rej.seqNum = m_ctx.txSeq++;
+            rej.cause = static_cast<uint8_t>(DirectCommCause::DCJ_CAUSE_REPLAY_DETECTED);
+            const OctetString &key = (m_ctx.kInt.length() > 0) ? m_ctx.kInt : m_ctx.kPreInt;
+            uint8_t alg = (m_ctx.selectedIntAlg != 0) ? m_ctx.selectedIntAlg
+                         : (containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC128) ? INT_HMAC_SHA256_MIC128 : INT_HMAC_SHA256_MIC32);
+            (void)crypto::pc5::direct::SignPdu(key, rej, alg);
             *outResp = std::move(rej);
         }
         transition(tNow, DirectCommStep::REJECTED);
@@ -443,12 +619,49 @@ bool DirectCommFlowEngine::handleIncoming(uint64_t tNow, const pc5::DirectCommPd
     else
         micKey = (m_ctx.kInt.length() > 0) ? &m_ctx.kInt : &m_ctx.kPreInt;
 
-    if (!crypto::pc5::direct::VerifyMic32(*micKey, in))
+    // Decide which integrity algorithm should be used for verification.
+    uint8_t expectedIntAlg = INT_HMAC_SHA256_MIC32;
+    if (in.msgType == pc5::DirectCommMsgType::DCR_U)
     {
+        // Pre-negotiation: infer from MIC tag present, and require it to be advertised.
+        if (in.mic128Present)
+            expectedIntAlg = INT_HMAC_SHA256_MIC128;
+        else
+            expectedIntAlg = INT_HMAC_SHA256_MIC32;
+
+        if (expectedIntAlg == INT_HMAC_SHA256_MIC128 && !containsAlg(in.intAlgList, INT_HMAC_SHA256_MIC128))
+        {
+            expectedIntAlg = 0xFF; // force failure -> MIC_FAILURE
+        }
+    }
+    else if (in.msgType == pc5::DirectCommMsgType::SMC)
+    {
+        expectedIntAlg = in.selectedIntAlg;
+    }
+    else
+    {
+        expectedIntAlg = (m_ctx.selectedIntAlg != 0) ? m_ctx.selectedIntAlg : INT_HMAC_SHA256_MIC32;
+    }
+
+    if (!crypto::pc5::direct::VerifyMic(*micKey, in, expectedIntAlg))
+    {
+        emitReject(DirectCommCause::DCJ_CAUSE_MIC_FAILURE);
         if (outResp)
         {
             pc5::DirectCommPdu rej;
-            makeReject(DirectCommCause::DCJ_CAUSE_MIC_FAILURE, rej);
+            rej.version = 1;
+            rej.msgType = pc5::DirectCommMsgType::DCJ;
+            rej.srcL2Id = m_ctx.enablePseudonymousL2Ids ? (m_ctx.sessionLocalL2Id != 0 ? m_ctx.sessionLocalL2Id : m_ctx.localL2Id)
+                                                        : m_ctx.localL2Id;
+            rej.dstL2Id = m_ctx.enablePseudonymousL2Ids ? (m_ctx.sessionPeerKnown ? m_ctx.sessionPeerL2Id : m_ctx.peerL2Id)
+                                                        : m_ctx.peerL2Id;
+            rej.txnId = m_ctx.txnId;
+            rej.seqNum = m_ctx.txSeq++;
+            rej.cause = static_cast<uint8_t>(DirectCommCause::DCJ_CAUSE_MIC_FAILURE);
+            const OctetString &key = (m_ctx.kInt.length() > 0) ? m_ctx.kInt : m_ctx.kPreInt;
+            uint8_t alg = (m_ctx.selectedIntAlg != 0) ? m_ctx.selectedIntAlg
+                         : (containsAlg(m_ctx.policy.intAlgList, INT_HMAC_SHA256_MIC128) ? INT_HMAC_SHA256_MIC128 : INT_HMAC_SHA256_MIC32);
+            (void)crypto::pc5::direct::SignPdu(key, rej, alg);
             *outResp = std::move(rej);
         }
         transition(tNow, DirectCommStep::REJECTED);
@@ -476,6 +689,10 @@ bool DirectCommFlowEngine::handleAsInitiator(uint64_t tNow, const pc5::DirectCom
                 makeReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE, rej);
                 *outResp = std::move(rej);
             }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE);
+            }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
             return false;
@@ -488,6 +705,10 @@ bool DirectCommFlowEngine::handleAsInitiator(uint64_t tNow, const pc5::DirectCom
                 pc5::DirectCommPdu rej;
                 makeReject(DirectCommCause::DCJ_CAUSE_KEY_NOT_FOUND, rej);
                 *outResp = std::move(rej);
+            }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_KEY_NOT_FOUND);
             }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
@@ -502,6 +723,28 @@ bool DirectCommFlowEngine::handleAsInitiator(uint64_t tNow, const pc5::DirectCom
                 makeReject(DirectCommCause::DCJ_CAUSE_POLICY_MISMATCH_INT, rej);
                 *outResp = std::move(rej);
             }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_POLICY_MISMATCH_INT);
+            }
+            transition(tNow, DirectCommStep::REJECTED);
+            clearSessionState();
+            return false;
+        }
+
+        // If configured to require MIC-128, reject downgrade.
+        if (m_ctx.policy.micTruncBits == 128 && m_ctx.policy.intRequired && in.selectedIntAlg != INT_HMAC_SHA256_MIC128)
+        {
+            if (outResp)
+            {
+                pc5::DirectCommPdu rej;
+                makeReject(DirectCommCause::DCJ_CAUSE_POLICY_MISMATCH_INT, rej);
+                *outResp = std::move(rej);
+            }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_POLICY_MISMATCH_INT);
+            }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
             return false;
@@ -510,13 +753,17 @@ bool DirectCommFlowEngine::handleAsInitiator(uint64_t tNow, const pc5::DirectCom
         if ((m_ctx.policy.intRequired && in.selectedIntAlg == INT_NULL) ||
             (m_ctx.policy.encRequired && in.selectedEncAlg == ENC_NULL))
         {
+            const DirectCommCause cause =
+                (in.selectedIntAlg == INT_NULL) ? DirectCommCause::DCJ_CAUSE_REQUIRED_INT : DirectCommCause::DCJ_CAUSE_REQUIRED_ENC;
             if (outResp)
             {
                 pc5::DirectCommPdu rej;
-                makeReject(in.selectedIntAlg == INT_NULL ? DirectCommCause::DCJ_CAUSE_REQUIRED_INT
-                                                         : DirectCommCause::DCJ_CAUSE_REQUIRED_ENC,
-                           rej);
+                makeReject(cause, rej);
                 *outResp = std::move(rej);
+            }
+            else
+            {
+                emitReject(cause);
             }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
@@ -540,7 +787,7 @@ bool DirectCommFlowEngine::handleAsInitiator(uint64_t tNow, const pc5::DirectCom
             comp.txnId = m_ctx.txnId;
             comp.seqNum = m_ctx.txSeq++;
             comp.result = 0;
-            comp.mic32 = crypto::pc5::direct::ComputeMic32(m_ctx.kInt, comp);
+            (void)crypto::pc5::direct::SignPdu(m_ctx.kInt, comp, m_ctx.selectedIntAlg);
             *outResp = std::move(comp);
         }
 
@@ -557,6 +804,10 @@ bool DirectCommFlowEngine::handleAsInitiator(uint64_t tNow, const pc5::DirectCom
                 makeReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE, rej);
                 *outResp = std::move(rej);
             }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE);
+            }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
             return false;
@@ -568,6 +819,17 @@ bool DirectCommFlowEngine::handleAsInitiator(uint64_t tNow, const pc5::DirectCom
         if (in.msgType == pc5::DirectCommMsgType::DATA_XFER)
         {
             m_ctx.lastRxData = in.data.copy();
+            if (!m_ctx.emittedFirstDataRx)
+            {
+                m_ctx.emittedFirstDataRx = true;
+                DirectCommEvent ev;
+                ev.type = DirectCommEventType::FIRST_DATA_RX;
+                ev.role = m_ctx.role;
+                ev.localL2Id = m_ctx.localL2Id;
+                ev.peerL2Id = m_ctx.peerL2Id;
+                ev.txnId = m_ctx.txnId;
+                m_ctx.events.push_back(ev);
+            }
             return true;
         }
         return false;
@@ -590,18 +852,27 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
                 makeReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE, rej);
                 *outResp = std::move(rej);
             }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE);
+            }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
             return false;
         }
 
-        if (in.knrpId != m_ctx.knrpId)
+        DirectCommCause keyCause = DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR;
+        if (!ensureRootKey(m_ctx.peerL2Id, in.knrpId, keyCause))
         {
             if (outResp)
             {
                 pc5::DirectCommPdu rej;
-                makeReject(DirectCommCause::DCJ_CAUSE_KEY_NOT_FOUND, rej);
+                makeReject(keyCause, rej);
                 *outResp = std::move(rej);
+            }
+            else
+            {
+                emitReject(keyCause);
             }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
@@ -624,6 +895,10 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
                 pc5::DirectCommPdu rej;
                 makeReject(decision.rejectCause, rej);
                 *outResp = std::move(rej);
+            }
+            else
+            {
+                emitReject(decision.rejectCause);
             }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
@@ -663,7 +938,7 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
             smc.selectedIntAlg = m_ctx.selectedIntAlg;
             smc.selectedEncAlg = m_ctx.selectedEncAlg;
             smc.knrpId = m_ctx.knrpId;
-            smc.mic32 = crypto::pc5::direct::ComputeMic32(m_ctx.kPreInt, smc);
+            (void)crypto::pc5::direct::SignPdu(m_ctx.kPreInt, smc, m_ctx.selectedIntAlg);
             *outResp = std::move(smc);
         }
 
@@ -680,6 +955,10 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
                 makeReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE, rej);
                 *outResp = std::move(rej);
             }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_UNEXPECTED_STATE);
+            }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
             return false;
@@ -692,6 +971,10 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
                 pc5::DirectCommPdu rej;
                 makeReject(DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR, rej);
                 *outResp = std::move(rej);
+            }
+            else
+            {
+                emitReject(DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR);
             }
             transition(tNow, DirectCommStep::REJECTED);
             clearSessionState();
@@ -707,7 +990,7 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
             acc.dstL2Id = m_ctx.peerL2Id;
             acc.txnId = m_ctx.txnId;
             acc.seqNum = m_ctx.txSeq++;
-            acc.mic32 = crypto::pc5::direct::ComputeMic32(m_ctx.kInt, acc);
+            (void)crypto::pc5::direct::SignPdu(m_ctx.kInt, acc, m_ctx.selectedIntAlg);
             *outResp = std::move(acc);
         }
 
@@ -719,8 +1002,32 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
         {
             m_ctx.lastRxData = in.data.copy();
 
+            if (!m_ctx.emittedFirstDataRx)
+            {
+                m_ctx.emittedFirstDataRx = true;
+                DirectCommEvent ev;
+                ev.type = DirectCommEventType::FIRST_DATA_RX;
+                ev.role = m_ctx.role;
+                ev.localL2Id = m_ctx.localL2Id;
+                ev.peerL2Id = m_ctx.peerL2Id;
+                ev.txnId = m_ctx.txnId;
+                m_ctx.events.push_back(ev);
+            }
+
             if (outResp)
             {
+                if (!m_ctx.emittedFirstDataTx)
+                {
+                    m_ctx.emittedFirstDataTx = true;
+                    DirectCommEvent ev;
+                    ev.type = DirectCommEventType::FIRST_DATA_TX;
+                    ev.role = m_ctx.role;
+                    ev.localL2Id = m_ctx.localL2Id;
+                    ev.peerL2Id = m_ctx.peerL2Id;
+                    ev.txnId = m_ctx.txnId;
+                    m_ctx.events.push_back(ev);
+                }
+
                 pc5::DirectCommPdu resp;
                 resp.version = 1;
                 resp.msgType = pc5::DirectCommMsgType::DATA_XFER;
@@ -729,7 +1036,7 @@ bool DirectCommFlowEngine::handleAsResponder(uint64_t tNow, const pc5::DirectCom
                 resp.txnId = m_ctx.txnId;
                 resp.seqNum = m_ctx.txSeq++;
                 resp.data = OctetString::FromAscii("ACK");
-                resp.mic32 = crypto::pc5::direct::ComputeMic32(m_ctx.kInt, resp);
+                (void)crypto::pc5::direct::SignPdu(m_ctx.kInt, resp, m_ctx.selectedIntAlg);
                 *outResp = std::move(resp);
             }
             return true;
@@ -758,9 +1065,28 @@ bool DirectCommFlowEngine::makeDataTransfer(const OctetString &data, pc5::Direct
     pdu.data = data.copy();
 
     if (m_ctx.selectedIntAlg != INT_NULL)
-        pdu.mic32 = crypto::pc5::direct::ComputeMic32(m_ctx.kInt, pdu);
+    {
+        (void)crypto::pc5::direct::SignPdu(m_ctx.kInt, pdu, m_ctx.selectedIntAlg);
+    }
     else
+    {
+        pdu.mic32Present = false;
+        pdu.mic128Present = false;
         pdu.mic32 = 0;
+        pdu.mic128 = {};
+    }
+
+    if (!m_ctx.emittedFirstDataTx)
+    {
+        m_ctx.emittedFirstDataTx = true;
+        DirectCommEvent ev;
+        ev.type = DirectCommEventType::FIRST_DATA_TX;
+        ev.role = m_ctx.role;
+        ev.localL2Id = m_ctx.localL2Id;
+        ev.peerL2Id = m_ctx.peerL2Id;
+        ev.txnId = m_ctx.txnId;
+        m_ctx.events.push_back(ev);
+    }
 
     out = std::move(pdu);
     return true;

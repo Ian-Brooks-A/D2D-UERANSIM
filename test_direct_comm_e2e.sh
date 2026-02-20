@@ -5,9 +5,14 @@ BUILD=build-ninja
 
 mkdir -p "$BUILD"
 cd "$BUILD"
-cmake -G Ninja \
-  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-  -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+
+CCACHE_BIN="$(command -v ccache || true)"
+CMAKE_LAUNCHER_ARGS=""
+if [ -n "$CCACHE_BIN" ]; then
+  CMAKE_LAUNCHER_ARGS="-DCMAKE_CXX_COMPILER_LAUNCHER=$CCACHE_BIN -DCMAKE_C_COMPILER_LAUNCHER=$CCACHE_BIN"
+fi
+
+cmake -G Ninja $CMAKE_LAUNCHER_ARGS \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   .. >/dev/null
 

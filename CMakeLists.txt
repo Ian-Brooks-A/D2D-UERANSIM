@@ -151,6 +151,14 @@ add_executable(direct-comm-keystore-test
 target_compile_options(direct-comm-keystore-test PRIVATE -Wall -Wextra -pedantic)
 target_link_libraries(direct-comm-keystore-test common-lib pthread)
 
+add_executable(direct-comm-service-hooks-test
+  src/tests/direct_comm_service_hooks_test.cpp
+  src/ue/prose/pc5_direct_comm_flow.cpp
+  src/ue/prose/direct_comm_keystore.cpp
+)
+target_compile_options(direct-comm-service-hooks-test PRIVATE -Wall -Wextra -pedantic)
+target_link_libraries(direct-comm-service-hooks-test common-lib pthread)
+
 add_executable(direct-comm-replay-window-test
   src/tests/direct_comm_replay_window_test.cpp
   src/ue/prose/pc5_direct_comm_flow.cpp
@@ -171,3 +179,10 @@ add_executable(direct-comm-repeat-sessions-test
 )
 target_compile_options(direct-comm-repeat-sessions-test PRIVATE -Wall -Wextra -pedantic)
 target_link_libraries(direct-comm-repeat-sessions-test common-lib pthread)
+
+add_executable(direct-comm-observability-test
+  src/tests/direct_comm_observability_test.cpp
+  src/ue/prose/pc5_direct_comm_flow.cpp
+)
+target_compile_options(direct-comm-observability-test PRIVATE -Wall -Wextra -pedantic)
+target_link_libraries(direct-comm-observability-test common-lib pthread)

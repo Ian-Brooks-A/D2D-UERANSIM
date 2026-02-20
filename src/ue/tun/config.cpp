@@ -8,6 +8,27 @@
 
 #include "config.hpp"
 
+#if !defined(__linux__)
+
+#include <utils/libc_error.hpp>
+
+namespace nr::ue::tun
+{
+
+int AllocateTun(const char *, char **)
+{
+    throw LibError("TUN device is only supported on Linux in this build");
+}
+
+void ConfigureTun(const char *, const char *, const char *, int, bool)
+{
+    throw LibError("TUN device configuration is only supported on Linux in this build");
+}
+
+} // namespace nr::ue::tun
+
+#else
+
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
@@ -380,3 +401,5 @@ void ConfigureTun(const char *tunName, const char *ipAddr, const char *netmask, 
 }
 
 } // namespace nr::ue::tun
+
+#endif // __linux__

@@ -9,7 +9,23 @@
 #include "eea3.hpp"
 #include "zuc.hpp"
 
+#if defined(__linux__)
 #include <endian.h>
+#elif defined(__APPLE__)
+#include <libkern/OSByteOrder.h>
+static inline uint32_t htobe32(uint32_t x) { return OSSwapHostToBigInt32(x); }
+static inline uint32_t be32toh(uint32_t x) { return OSSwapBigToHostInt32(x); }
+#else
+#include <cstdint>
+// Fallback: assume little-endian host; convert to big-endian.
+static inline uint32_t htobe32(uint32_t x)
+{
+    return ((x & 0x000000FFu) << 24) | ((x & 0x0000FF00u) << 8) | ((x & 0x00FF0000u) >> 8) |
+           ((x & 0xFF000000u) >> 24);
+}
+static inline uint32_t be32toh(uint32_t x) { return htobe32(x); }
+#endif
+
 #include <vector>
 
 namespace crypto::eea3

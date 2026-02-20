@@ -143,7 +143,14 @@ bool EncodeDirectCommPdu(const DirectCommPdu &pdu, OctetString &out)
     }
 
     // MIC is always last TLV
-    writeTlvU32(out, IeTag::MIC32, pdu.mic32);
+    if (pdu.mic128Present || pdu.mic128.length() == 16)
+    {
+        writeTlvOctet(out, IeTag::MIC128, pdu.mic128);
+    }
+    else
+    {
+        writeTlvU32(out, IeTag::MIC32, pdu.mic32);
+    }
     return true;
 }
 
@@ -236,13 +243,23 @@ std::optional<DirectCommPdu> DecodeDirectCommPdu(const uint8_t *data, int len)
             break;
         case IeTag::MIC32:
             if (tlvLen != 4) return std::nullopt;
+            pdu.mic32Present = true;
             pdu.mic32 = getU32(val);
+            break;
+        case IeTag::MIC128:
+            if (tlvLen != 16) return std::nullopt;
+            pdu.mic128Present = true;
+            pdu.mic128 = OctetString::FromArray(val, tlvLen);
             break;
         default:
             // Unknown IE: tolerate (skip)
             break;
         }
     }
+
+    // MIC structural sanity: at most one MIC IE.
+    if (pdu.mic32Present && pdu.mic128Present)
+        return std::nullopt;
 
     // Validate required IEs per message type
     switch (pdu.msgType)

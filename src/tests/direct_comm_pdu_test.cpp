@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include <lib/pc5/direct_comm_pdu.hpp>
+#include <lib/crypt/direct_comm_kdf.hpp>
 
 using namespace pc5;
 
@@ -462,6 +463,156 @@ static void testDuplicateIeRejection()
     printf("  Test 15 (duplicate IE rejection): PASS\n");
 }
 
+// ── Test 16: MIC-128 roundtrip ─────────────────────────────────────────
+
+static void testMic128Roundtrip()
+{
+    DirectCommPdu pdu;
+    pdu.msgType = DirectCommMsgType::DCA;
+    pdu.srcL2Id = 1;
+    pdu.dstL2Id = 2;
+    pdu.txnId = 3;
+    pdu.seqNum = 4;
+
+    pdu.mic128Present = true;
+    pdu.mic128 = OctetString::FromHex("000102030405060708090a0b0c0d0e0f");
+
+    OctetString buf;
+    assert(EncodeDirectCommPdu(pdu, buf));
+
+    auto dec = DecodeDirectCommPdu(buf.data(), buf.length());
+    assert(dec.has_value());
+    assert(dec->mic128Present);
+    assert(dec->mic128.length() == 16);
+    assert(memcmp(dec->mic128.data(), pdu.mic128.data(), 16) == 0);
+
+    printf("  Test 16 (MIC-128 roundtrip): PASS\n");
+}
+
+// ── Test 17: Reject if both MIC32 and MIC128 are present ───────────────
+
+static void testBothMicRejected()
+{
+    OctetString buf;
+    buf.appendOctet(1);
+    buf.appendOctet(static_cast<uint8_t>(DirectCommMsgType::DCA));
+    buf.appendOctet4(uint32_t(1));
+    buf.appendOctet4(uint32_t(2));
+    buf.appendOctet4(uint32_t(3));
+    buf.appendOctet4(uint32_t(4));
+
+    // MIC32
+    buf.appendOctet(0x0E); buf.appendOctet2(uint16_t(4));
+    buf.appendOctet4(uint32_t(0x01020304));
+
+    // MIC128
+    buf.appendOctet(0x0F); buf.appendOctet2(uint16_t(16));
+    for (int i = 0; i < 16; i++) buf.appendOctet(uint8_t(i));
+
+    auto dec = DecodeDirectCommPdu(buf.data(), buf.length());
+    assert(!dec.has_value());
+
+    printf("  Test 17 (both MIC32+MIC128 reject): PASS\n");
+}
+
+// ── Test 18/19/20: MIC vectors (fixed) + negative cases ─────────────────
+
+static void testMicVectors()
+{
+    // Vector A — DCR_U
+    OctetString kInt = OctetString::FromHex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f");
+
+    DirectCommPdu dcr;
+    dcr.version = 0x01;
+    dcr.msgType = DirectCommMsgType::DCR_U;
+    dcr.srcL2Id = 0x11223344;
+    dcr.dstL2Id = 0x55667788;
+    dcr.txnId = 0xA1A2A3A4;
+    dcr.seqNum = 0x00000001;
+    dcr.knrpId = "knrp-test";
+    dcr.nonceI = OctetString::FromHex("000102030405060708090a0b0c0d0e0f");
+    dcr.intAlgList = {0x02, 0x01};
+    dcr.encAlgList = {0x00};
+    dcr.intRequired = 0x01;
+    dcr.encRequired = 0x00;
+    dcr.userInfo = "alice";
+
+    uint32_t mic32A = crypto::pc5::direct::ComputeMic32(kInt, dcr);
+    assert(mic32A == 0xDA4E79DC);
+
+    OctetString mic128A = crypto::pc5::direct::ComputeMic128(kInt, dcr);
+    assert(mic128A == OctetString::FromHex("da4e79dcbc301636983c903a4b062463"));
+
+    // Vector B — DATA_XFER
+    DirectCommPdu data;
+    data.version = 0x01;
+    data.msgType = DirectCommMsgType::DATA_XFER;
+    data.srcL2Id = 0x11223344;
+    data.dstL2Id = 0x55667788;
+    data.txnId = 0xA1A2A3A4;
+    data.seqNum = 0x00000002;
+    data.data = OctetString::FromAscii("hello-pc5");
+
+    uint32_t mic32B = crypto::pc5::direct::ComputeMic32(kInt, data);
+    assert(mic32B == 0x80B050D4);
+
+    OctetString mic128B = crypto::pc5::direct::ComputeMic128(kInt, data);
+    assert(mic128B == OctetString::FromHex("80b050d41f18d3cd1e0697b81b37679b"));
+
+    printf("  Test 18 (MIC vectors A/B MIC32+MIC128): PASS\n");
+}
+
+static void testMicTamperNegative()
+{
+    OctetString kInt = OctetString::FromHex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f");
+
+    DirectCommPdu pdu;
+    pdu.version = 0x01;
+    pdu.msgType = DirectCommMsgType::DATA_XFER;
+    pdu.srcL2Id = 0x11223344;
+    pdu.dstL2Id = 0x55667788;
+    pdu.txnId = 0xA1A2A3A4;
+    pdu.seqNum = 0x00000002;
+    pdu.data = OctetString::FromAscii("hello-pc5");
+
+    // Sign with MIC-128.
+    assert(crypto::pc5::direct::SignPdu(kInt, pdu, 0x02));
+
+    // Tamper: flip seqNum but keep MIC unchanged.
+    DirectCommPdu tampered = pdu;
+    tampered.seqNum ^= 1;
+
+    assert(!crypto::pc5::direct::VerifyMic(kInt, tampered, 0x02));
+
+    printf("  Test 19 (MIC-128 tamper negative): PASS\n");
+}
+
+static void testMicWrongKeyNegative()
+{
+    OctetString kInt = OctetString::FromHex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f");
+    OctetString wrong = OctetString::FromHex("0000000000000000000000000000000000000000000000000000000000000000");
+
+    DirectCommPdu pdu;
+    pdu.version = 0x01;
+    pdu.msgType = DirectCommMsgType::DCR_U;
+    pdu.srcL2Id = 0x11223344;
+    pdu.dstL2Id = 0x55667788;
+    pdu.txnId = 0xA1A2A3A4;
+    pdu.seqNum = 0x00000001;
+    pdu.knrpId = "knrp-test";
+    pdu.nonceI = OctetString::FromHex("000102030405060708090a0b0c0d0e0f");
+    pdu.intAlgList = {0x02, 0x01};
+    pdu.encAlgList = {0x00};
+    pdu.intRequired = 0x01;
+    pdu.encRequired = 0x00;
+    pdu.userInfo = "alice";
+
+    assert(crypto::pc5::direct::SignPdu(kInt, pdu, 0x02));
+    assert(!crypto::pc5::direct::VerifyMic(wrong, pdu, 0x02));
+
+    printf("  Test 20 (MIC-128 wrong-key negative): PASS\n");
+}
+
 // ── main ────────────────────────────────────────────────────────────────
 
 int main()
@@ -481,6 +632,11 @@ int main()
     testTruncatedPdu();
     testTruncatedTlv();
     testDuplicateIeRejection();
+    testMic128Roundtrip();
+    testBothMicRejected();
+    testMicVectors();
+    testMicTamperNegative();
+    testMicWrongKeyNegative();
 
     printf("OK\n");
     return 0;

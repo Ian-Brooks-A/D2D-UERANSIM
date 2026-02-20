@@ -21,7 +21,7 @@ static void testHappyPathFirstIntersection()
 
     auto d = NegotiatePc5Policy(local, remote);
     assert(d.ok);
-    assert(d.selectedIntAlg == 0x01); // first in remote offer that local supports
+    assert(d.selectedIntAlg == 0x02); // prefer strongest (MIC-128) in intersection
     assert(d.selectedEncAlg == 0x10);
 
     printf("  happy-path first-intersection: PASS\n");

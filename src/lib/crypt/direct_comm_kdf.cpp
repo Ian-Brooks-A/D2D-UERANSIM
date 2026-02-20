@@ -86,11 +86,8 @@ static void writeTlvVecU8(OctetString &s, ::pc5::IeTag tag, const std::vector<ui
     writeTlv(s, tag, vec.data(), static_cast<uint16_t>(vec.size()));
 }
 
-uint32_t ComputeMic32(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu)
+static OctetString BuildMicInput(const ::pc5::DirectCommPdu &pdu)
 {
-    if (kInt.length() == 0)
-        return 0;
-
     OctetString input;
 
     // Header
@@ -141,8 +138,21 @@ uint32_t ComputeMic32(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu)
         break;
 
     default:
-        return 0;
+        // Unknown type -> empty, caller treats as failure.
+        break;
     }
+
+    return input;
+}
+
+uint32_t ComputeMic32(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu)
+{
+    if (kInt.length() == 0)
+        return 0;
+
+    OctetString input = BuildMicInput(pdu);
+    if (input.length() == 0)
+        return 0;
 
     auto mac = crypto::HmacSha256(kInt, input);
 
@@ -152,9 +162,78 @@ uint32_t ComputeMic32(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu)
            (static_cast<uint32_t>(mac.data()[3]));
 }
 
+OctetString ComputeMic128(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu)
+{
+    if (kInt.length() == 0)
+        return {};
+
+    OctetString input = BuildMicInput(pdu);
+    if (input.length() == 0)
+        return {};
+
+    auto mac = crypto::HmacSha256(kInt, input);
+    return OctetString::FromArray(mac.data(), 16);
+}
+
 bool VerifyMic32(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu)
 {
+    if (!pdu.mic32Present)
+        return false;
     return ComputeMic32(kInt, pdu) == pdu.mic32;
+}
+
+bool VerifyMic128(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu)
+{
+    if (!pdu.mic128Present || pdu.mic128.length() != 16)
+        return false;
+    auto mic = ComputeMic128(kInt, pdu);
+    return mic.length() == 16 && mic == pdu.mic128;
+}
+
+bool VerifyMic(const OctetString &kInt, const ::pc5::DirectCommPdu &pdu, uint8_t intAlgId)
+{
+    // repo-local IDs: 0x00 NULL, 0x01 MIC32, 0x02 MIC128
+    if (intAlgId == 0x00)
+        return true;
+
+    if (intAlgId == 0x01)
+        return VerifyMic32(kInt, pdu);
+
+    if (intAlgId == 0x02)
+        return VerifyMic128(kInt, pdu);
+
+    return false;
+}
+
+bool SignPdu(const OctetString &kInt, ::pc5::DirectCommPdu &pdu, uint8_t intAlgId)
+{
+    // Enforce non-empty key when MIC required.
+    if (intAlgId != 0x00 && kInt.length() == 0)
+        return false;
+
+    pdu.mic32Present = false;
+    pdu.mic128Present = false;
+    pdu.mic128 = {};
+    pdu.mic32 = 0;
+
+    if (intAlgId == 0x00)
+        return true;
+
+    if (intAlgId == 0x01)
+    {
+        pdu.mic32Present = true;
+        pdu.mic32 = ComputeMic32(kInt, pdu);
+        return true;
+    }
+
+    if (intAlgId == 0x02)
+    {
+        pdu.mic128Present = true;
+        pdu.mic128 = ComputeMic128(kInt, pdu);
+        return pdu.mic128.length() == 16;
+    }
+
+    return false;
 }
 
 } // namespace crypto::pc5::direct

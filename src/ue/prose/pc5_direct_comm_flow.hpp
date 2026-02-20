@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <lib/pc5/direct_comm_pdu.hpp>
+#include <ue/prose/direct_comm_keystore.hpp>
 #include <utils/octet_string.hpp>
 
 namespace nr::ue::prose
@@ -40,11 +41,13 @@ enum class DirectCommRole : uint8_t
 using DirectCommCause = pc5::DirectCommRejectCause;
 
 constexpr uint8_t INT_NULL = 0x00;
+constexpr uint8_t INT_HMAC_SHA256_MIC32 = 0x01;
+constexpr uint8_t INT_HMAC_SHA256_MIC128 = 0x02;
 constexpr uint8_t ENC_NULL = 0x00;
 
 struct DirectCommPolicy
 {
-    std::vector<uint8_t> intAlgList{0x01};
+    std::vector<uint8_t> intAlgList{INT_HMAC_SHA256_MIC32};
     std::vector<uint8_t> encAlgList{0x00};
     bool intRequired{true};
     bool encRequired{false};
@@ -77,6 +80,34 @@ struct DirectCommStepTransition
     DirectCommStep from;
     DirectCommStep to;
 };
+
+enum class DirectCommEventType : uint8_t
+{
+    SESSION_START = 0,
+    STEP_TRANSITION = 1,
+    REJECT = 2,
+    FIRST_DATA_TX = 3,
+    FIRST_DATA_RX = 4,
+};
+
+const char *DirectCommEventTypeName(DirectCommEventType t);
+
+struct DirectCommEvent
+{
+    DirectCommEventType type{DirectCommEventType::STEP_TRANSITION};
+
+    // Optional fields depending on type.
+    DirectCommStep from{DirectCommStep::IDLE};
+    DirectCommStep to{DirectCommStep::IDLE};
+
+    DirectCommCause rejectCause{DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR};
+
+    DirectCommRole role{DirectCommRole::INITIATOR};
+    uint32_t localL2Id{0};
+    uint32_t peerL2Id{0};
+    uint32_t txnId{0};
+};
+
 
 class DirectCommAntiReplay
 {
@@ -130,8 +161,18 @@ struct DirectCommContext
 
     uint32_t txnId{1};
 
+    // ProSe application context (used for KNRP keystore lookup).
+    // If empty, treated as "default".
+    std::string appId{"default"};
+
+    // Root key selection for this session.
+    // - If kNrProSe is pre-provisioned directly in the context, it is used as-is.
+    // - Otherwise, if knrpKeystore is provided, the engine will lookup K_NR_ProSe using
+    //   (peerL2Id, knrpId, appId) when starting/accepting a session.
+    const DirectCommKnrpKeystore *knrpKeystore{nullptr};
+
     std::string knrpId{"knrp-default"};
-    OctetString kNrProSe{}; // pre-provisioned master key (mock)
+    OctetString kNrProSe{}; // 32B pre-provisioned master key (mock)
 
     DirectCommPolicy policy{};
 
@@ -159,10 +200,17 @@ struct DirectCommContext
     // Last received data (for tests)
     OctetString lastRxData{};
 
+    // (removed duplicate observability fields)
+
     // Anti-replay (seqNum) per (txnId,senderL2Id)
     DirectCommAntiReplay antiReplay{};
 
     std::vector<DirectCommStepTransition> transitions{};
+
+    // Deterministic observability hooks for tests/integration.
+    std::vector<DirectCommEvent> events{};
+    bool emittedFirstDataTx{false};
+    bool emittedFirstDataRx{false};
 };
 
 class DirectCommFlowEngine
@@ -172,6 +220,9 @@ class DirectCommFlowEngine
 
     DirectCommStep currentStep() const;
     const DirectCommContext &context() const;
+
+    // Drain (move out) accumulated deterministic events.
+    std::vector<DirectCommEvent> drainEvents();
 
     // Hygiene: abort must always clear session state/derived keys.
     // Resets to IDLE (initiator) or WAIT_DCR (responder).
@@ -207,6 +258,11 @@ class DirectCommFlowEngine
     void transition(uint64_t nowMs, DirectCommStep to);
     OctetString generateNonce16();
 
+    // Ensure K_NR_ProSe is available for (peerL2Id,knrpId,appId) and update derived K_pre_int.
+    // Returns false and sets outCause on failure.
+    bool ensureRootKey(uint32_t peerL2Id, const std::string &knrpId, DirectCommCause &outCause);
+
+    void emitReject(DirectCommCause cause);
     bool makeReject(DirectCommCause cause, pc5::DirectCommPdu &out);
     bool makeAbort(uint8_t cause, pc5::DirectCommPdu &out);
 

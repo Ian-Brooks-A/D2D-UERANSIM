@@ -59,6 +59,7 @@ int main()
     abortPdu.txnId = initiator.context().txnId;
     abortPdu.seqNum = 1000; // higher than any prior
     abortPdu.cause = static_cast<uint8_t>(DirectCommCause::DCJ_CAUSE_INTERNAL_ERROR);
+    abortPdu.mic32Present = true;
     abortPdu.mic32 = crypto::pc5::direct::ComputeMic32(initiator.context().kInt, abortPdu);
 
     assert(responder.handleIncoming(10, abortPdu, nullptr));

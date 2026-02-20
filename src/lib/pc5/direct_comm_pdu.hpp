@@ -62,6 +62,7 @@ enum class IeTag : uint8_t
     CAUSE          = 0x0C,
     DATA_PAYLOAD   = 0x0D,
     MIC32          = 0x0E,
+    MIC128         = 0x0F,
 };
 
 // ── PDU struct ──────────────────────────────────────────────────────────
@@ -101,7 +102,11 @@ struct DirectCommPdu
     OctetString data{};
 
     // MIC (all messages)
+    // Exactly one of these should be present on the wire when integrity != INT_NULL.
+    bool mic32Present{false};
+    bool mic128Present{false};
     uint32_t mic32{0};
+    OctetString mic128{}; // 16B
 };
 
 // Encode PDU to binary. Returns true on success.

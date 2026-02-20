@@ -29,6 +29,8 @@ class OctetString
     {
     }
 
+    OctetString(const OctetString &other) = default;
+
     OctetString(OctetString &&octetString) noexcept : m_data(std::move(octetString.m_data))
     {
     }
@@ -78,18 +80,20 @@ class OctetString
     [[nodiscard]] OctetString subCopy(int index, int length) const;
 
   public:
+    OctetString &operator=(const OctetString &other) = default;
+
     inline OctetString &operator=(OctetString &&other) noexcept
     {
         m_data = std::move(other.m_data);
         return *this;
     }
 
-    inline bool operator==(const OctetString &other)
+    inline bool operator==(const OctetString &other) const
     {
         return m_data == other.m_data;
     }
 
-    inline bool operator!=(const OctetString &other)
+    inline bool operator!=(const OctetString &other) const
     {
         return m_data != other.m_data;
     }
